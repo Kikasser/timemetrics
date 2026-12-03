@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://timemetrics-fvm.pages.dev/sitemap.xml
