@@ -1,0 +1,146 @@
+name: SEO and measurement quality checks
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', 'src/**', '.github/workflows/seo-quality.yml']
+  pull_request:
+    paths: ['site/**', 'src/**', '.github/workflows/seo-quality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: seo-quality-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SITE_ROOT: site
+      SITE_HOST: timemetrics-fvm.pages.dev
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate indexability, public files and measurement references
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit, urljoin, unquote
+          import os, re, sys, xml.etree.ElementTree as ET
+          
+          root = Path(os.environ["SITE_ROOT"])
+          host = os.environ["SITE_HOST"]
+          origin = "https://" + host
+          errors, warnings = [], []
+          def err(msg): errors.append(msg)
+          def warn(msg): warnings.append(msg)
+          def read(path): return path.read_text(encoding="utf-8")
+          
+          class Page(HTMLParser):
+              def __init__(self, content):
+                  super().__init__(convert_charrefs=True)
+                  self.canonical, self.alt, self.scripts, self.assets = [], [], [], []
+                  self.description, self.noindex, self.title = False, False, ""
+                  self.in_title = False
+                  self.feed(content)
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  rel = (a.get("rel") or "").lower().split()
+                  if tag == "title": self.in_title = True
+                  if tag == "meta":
+                      name = (a.get("name") or "").lower()
+                      value = a.get("content") or ""
+                      if name == "description": self.description = bool(value.strip())
+                      if name in ("robots", "googlebot") and "noindex" in value.lower(): self.noindex = True
+                  if tag == "link":
+                      if "canonical" in rel: self.canonical.append(a.get("href", ""))
+                      if "alternate" in rel and a.get("hreflang"): self.alt.append((a["hreflang"], a.get("href", "")))
+                      if "stylesheet" in rel and a.get("href"): self.assets.append(a["href"])
+                  if tag == "script" and a.get("src"): self.scripts.append(a["src"])
+              def handle_data(self, data):
+                  if self.in_title: self.title += data
+              def handle_endtag(self, tag):
+                  if tag == "title": self.in_title = False
+          
+          def local_file(url, base):
+              u = urlsplit(urljoin(base, url))
+              if u.netloc != host: return None
+              p = root / unquote(u.path).lstrip("/")
+              # Do not resolve paths outside the public directory.
+              if not p.resolve().is_relative_to(root.resolve()): return None
+              if u.path.endswith("/"): return p / "index.html"
+              if p.is_file(): return p
+              if p.is_dir(): return p / "index.html"
+              if not p.suffix and p.with_suffix(".html").exists(): return p.with_suffix(".html")
+              return p
+          
+          for file in ("robots.txt", "sitemap.xml", "ads.txt"):
+              if not (root/file).is_file(): err(f"Missing {root/file}")
+          if errors:
+              print("\n".join(errors)); sys.exit(1)
+          robots = read(root/"robots.txt")
+          if not re.search(r"(?im)^Sitemap:\s*"+re.escape(origin+"/sitemap.xml")+r"\s*$", robots): err("robots.txt does not declare this production sitemap")
+          if re.search(r"(?im)^Disallow:\s*/\s*$", robots): warn("robots.txt has a site-wide Disallow rule; review its user-agent scope")
+          if not re.search(r"(?im)^google\.com\s*,\s*pub-2189538164956745\s*,\s*DIRECT\s*,\s*f08c47fec0942fa0\s*$", read(root/"ads.txt")): err("Expected publisher is missing in ads.txt")
+          try:
+              xml = ET.parse(root/"sitemap.xml")
+              sitemap = [el.text.strip() for el in xml.findall(".//{http://www.sitemaps.org/schemas/sitemap/0.9}loc") if el.text]
+          except ET.ParseError as ex:
+              print(f"Invalid sitemap XML: {ex}"); sys.exit(1)
+          if not sitemap: err("Empty sitemap")
+          if len(set(sitemap)) != len(sitemap): err("Duplicate sitemap URLs")
+          if origin+"/" not in sitemap: err("Homepage missing from sitemap")
+          for url in sitemap:
+              u = urlsplit(url)
+              if u.scheme != "https" or u.netloc != host or u.query or u.fragment:
+                  err(f"Non-production or parameterized sitemap URL: {url}")
+          
+          if root.name == "site":
+              pages = {}
+              for url in sitemap:
+                  path = local_file(url, origin+"/")
+                  if path is None or not path.is_file():
+                      err(f"Sitemap path missing: {url}"); continue
+                  if path.suffix.lower() != ".html":
+                      warn(f"Non-HTML sitemap entry: {url}"); continue
+                  html = read(path)
+                  p = Page(html); pages[url] = p
+                  if p.canonical != [url]: err(f"Canonical mismatch: {url} -> {p.canonical}")
+                  if p.noindex: err(f"Indexable sitemap URL contains noindex: {url}")
+                  if not p.title.strip(): warn(f"Missing title: {url}")
+                  if not p.description: warn(f"Missing description: {url}")
+                  sources = [html]
+                  for src in p.scripts + p.assets:
+                      u = urlsplit(urljoin(url, src))
+                      if u.scheme not in ("http", "https") or u.netloc != host: continue
+                      local = local_file(src, url)
+                      if local is None or not local.is_file(): err(f"Missing local resource on {url}: {src}")
+                      elif local.suffix == ".js" and local.stat().st_size < 1_000_000: sources.append(read(local))
+                  joined = "\n".join(sources)
+                  if "GTM-K2ZHS7DB" not in joined: warn(f"No direct/shared GTM reference detected: {url}")
+                  elif "CONSENT_MODE_DATA_READY" not in joined: warn(f"Review consent gating: {url}")
+              for url, page in pages.items():
+                  seen = set()
+                  for lang, alt in page.alt:
+                      if lang in seen: warn(f"Duplicate hreflang {lang}: {url}")
+                      seen.add(lang)
+                      if alt not in pages:
+                          warn(f"Hreflang target absent from sitemap: {url} -> {alt}")
+                      elif alt != url and url not in [v for _, v in pages[alt].alt]:
+                          warn(f"Hreflang return link absent: {url} -> {alt}")
+          else:
+              # BusinessCalc uses generated TanStack routes rather than static HTML.
+              source = read(Path("src/lib/calculators.ts"))
+              valid = {origin+"/"} | {origin+"/calculadoras/"+v for v in re.findall(r'\bslug:\s*"([^"]+)"', source)}
+              for url in sitemap:
+                  if url not in valid: err(f"Sitemap URL does not correspond to a calculator route: {url}")
+              for url in sorted(valid-set(sitemap)): warn(f"Calculator missing from sitemap: {url}")
+              shell = read(Path("src/routes/__root.tsx"))
+              if "GTM-K2ZHS7DB" not in shell or "CONSENT_MODE_DATA_READY" not in shell: err("Shared consent-gated GTM integration missing from root shell")
+          
+          print(f"{host}: {len(sitemap)} sitemap URLs, {len(errors)} errors, {len(warnings)} review warnings")
+          for msg in errors: print("ERROR: "+msg)
+          for msg in warnings: print("WARNING: "+msg)
+          # Warnings highlight issues without assuming that non-tracked/legal pages require tags.
+          sys.exit(1 if errors else 0)
+          PY
