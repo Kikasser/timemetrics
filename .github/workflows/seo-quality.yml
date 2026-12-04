@@ -144,3 +144,13 @@ jobs:
           # Warnings highlight issues without assuming that non-tracked/legal pages require tags.
           sys.exit(1 if errors else 0)
           PY
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run decision model regression tests
+        run: |
+          for test in tests/*.test.cjs; do
+            [ -f "$test" ] || continue
+            node "$test" || exit 1
+          done

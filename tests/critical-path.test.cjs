@@ -1,0 +1,2 @@
+const {calculate}=require('../site/critical-path.js'),assert=require('node:assert/strict');
+const r=calculate('A|2|\nB|4|A\nC|3|A\nD|2|B,C');assert.equal(r.duration,8);assert.equal(r.rows.find(x=>x.id==='C').float,1);assert.deepEqual(r.rows.filter(x=>x.critical).map(x=>x.id),['A','B','D']);assert.throws(()=>calculate('A|1|B\nB|1|A'),/cycle/);assert.throws(()=>calculate('A|1|Z'),/missing/);assert.throws(()=>calculate('A|1|\nA|2|'),/duplicate/);console.log('critical path regression passed');
